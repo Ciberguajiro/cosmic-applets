@@ -301,7 +301,13 @@ impl cosmic::Application for Minimize {
                     ));
                 }
             }
-            Message::CloseOverflowPopup => todo!(),
+            Message::CloseOverflowPopup => {
+                if let Some(id) = self.overflow_popup.take() {
+                    return cosmic::surface::surface_task(cosmic::surface::action::destroy_popup(
+                        id,
+                    ));
+                }
+            }
             Message::Surface(a) => {
                 return cosmic::task::message(cosmic::Action::Surface(a));
             }
