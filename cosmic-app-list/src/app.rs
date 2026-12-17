@@ -109,7 +109,9 @@ fn icon_background_container<'a>(
         .class(Container::custom(move |theme| container::Style {
             background: Some(Background::Color(bg)),
             border: Border {
+                color: theme.cosmic().on_bg_color().into(),
                 radius: theme.cosmic().corner_radii.radius_xs.into(),
+                width: 1.0,
                 ..Default::default()
             },
             ..Default::default()
@@ -914,7 +916,23 @@ impl CosmicAppList {
                     .size(128)
                     .width(app_icon.icon_size.into())
                     .height(app_icon.icon_size.into());
-                    let btn = button::custom(cosmic_icon)
+                    let badge = container(text::caption(format!("{}", group.apps.len())).size(10))
+                        .padding([0, 2])
+                        .class(Container::custom(|theme| container::Style {
+                            background: Some(Background::Color(
+                                theme.cosmic().accent_color().into(),
+                            )),
+                            border: Border {
+                                radius: 6.0.into(),
+                                ..Default::default()
+                            },
+                            text_color: Some(theme.cosmic().on_accent_color().into()),
+                            ..Default::default()
+                        }));
+                    let content = row(vec![cosmic_icon.into(), badge.into()])
+                        .align_y(Alignment::Center)
+                        .spacing(2);
+                    let btn = button::custom(content)
                         .padding(app_icon.padding)
                         .class(app_list_icon_style(false))
                         .on_press(Message::GroupPopup(Some(group.id), window_id));
