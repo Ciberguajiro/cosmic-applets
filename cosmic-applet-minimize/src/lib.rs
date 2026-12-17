@@ -11,6 +11,7 @@ use std::borrow::Cow;
 use crate::localize::localize;
 use cosmic::{
     Task, app,
+    cosmic_config::{Config, CosmicConfigEntry},
     applet::cosmic_panel_config::PanelAnchor,
     cctk::{
         sctk::reexports::calloop, toplevel_info::ToplevelInfo,
@@ -25,6 +26,7 @@ use cosmic::{
 use cosmic::iced::widget::{Column, Row, text};
 
 use cosmic::{Element, widget::tooltip};
+use cosmic_app_list_config::{APP_ID, AppListConfig};
 use std::sync::LazyLock;
 use wayland_subscription::{
     ToplevelRequest, ToplevelUpdate, WaylandImage, WaylandRequest, WaylandUpdate,
@@ -53,10 +55,22 @@ struct Minimize {
     apps: Vec<App>,
     tx: Option<calloop::channel::Sender<WaylandRequest>>,
     overflow_popup: Option<window::Id>,
+    app_list_config: AppListConfig,
 }
 
 impl Minimize {
-    fn max_icon_count(&self) -> Option<usize> {
+    fn visible_apps(&self) -> Vec<&App> {
+        self.apps
+            .iter()
+            .filter(|app| {
+                let app_key = app.desktop_entry.id().to_string();
+                !self.app_list_config.favorites.contains(&app_key)
+                    && self.app_list_config.group_for_app(&app_key).is_none()
+            })
+            .collect()
+    }
+
+    fn max_icon_count(&self, app_len: usize) -> Option<usize> {
         let mut index = None;
         let Some(max_major_axis_len) = self.core.applet.suggested_bounds.as_ref().map(|c| {
             // if we have a configure for width and height, we're in a overflow popup
@@ -71,10 +85,10 @@ impl Minimize {
             + self.core.applet.suggested_padding(true).0 * 2
             + 4;
         let btn_count = max_major_axis_len / button_total_size as u32;
-        if btn_count >= self.apps.len() as u32 {
+        if btn_count >= app_len as u32 {
             index = None;
         } else {
-            index = Some((btn_count as usize).max(2).min(self.apps.len()));
+            index = Some((btn_count as usize).max(2).min(app_len));
         }
         index
     }
@@ -121,6 +135,7 @@ enum Message {
     OpenOverflowPopup,
     CloseOverflowPopup,
     Surface(surface::Action<Message>),
+    ConfigUpdated(AppListConfig),
 }
 
 impl cosmic::Application for Minimize {
@@ -130,9 +145,14 @@ impl cosmic::Application for Minimize {
     const APP_ID: &'static str = "com.system76.CosmicAppletMinimize";
 
     fn init(core: cosmic::app::Core, _flags: ()) -> (Self, app::Task<Message>) {
+        let app_list_config = Config::new(APP_ID, AppListConfig::VERSION)
+            .ok()
+            .and_then(|c| AppListConfig::get_entry(&c).ok())
+            .unwrap_or_default();
         let mut app = Self {
             core,
             locales: fde::get_languages_from_env(),
+            app_list_config,
             ..Default::default()
         };
 
@@ -245,7 +265,7 @@ impl cosmic::Application for Minimize {
                         |_| Default::default(),
                         |app: &mut Self| {
                             let new_id = window::Id::unique();
-                            let pos = app.max_icon_count().unwrap_or_default();
+                            let pos = app.max_icon_count(app.visible_apps().len()).unwrap_or_default();
 
                             app.overflow_popup = Some(new_id);
                             let icon_size = app.core.applet.suggested_size(true).0 as u32
@@ -285,21 +305,29 @@ impl cosmic::Application for Minimize {
             Message::Surface(a) => {
                 return cosmic::task::message(cosmic::Action::Surface(a));
             }
+            Message::ConfigUpdated(config) => {
+                self.app_list_config = config;
+            }
         }
         Task::none()
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        wayland_subscription::wayland_subscription().map(Message::Wayland)
+        Subscription::batch([
+            wayland_subscription::wayland_subscription().map(Message::Wayland),
+            self.core.watch_config(APP_ID).map(|u| {
+                for why in u.errors {
+                    tracing::error!(why = why.to_string(), "Error watching config");
+                }
+                Message::ConfigUpdated(u.config)
+            }),
+        ])
     }
 
     fn view(&self) -> Element<'_, Self::Message> {
-        let max_icon_count = self.max_icon_count().map_or(self.apps.len(), |n| {
-            if n < self.apps.len() {
-                n - 1
-            } else {
-                self.apps.len()
-            }
+        let apps = self.visible_apps();
+        let max_icon_count = self.max_icon_count(apps.len()).map_or(apps.len(), |n| {
+            if n < apps.len() { n - 1 } else { apps.len() }
         });
         let (width, _) = self.core.applet.suggested_size(false);
         let (major_padding, cross_padding) = self.core.applet.suggested_padding(false);
@@ -311,7 +339,7 @@ impl cosmic::Application for Minimize {
         } else {
             (cross_padding, major_padding)
         };
-        let icon_buttons = self.apps[..max_icon_count].iter().map(|app| {
+        let icon_buttons = apps[..max_icon_count].iter().map(|app| {
             self.core
                 .applet
                 .applet_tooltip(
@@ -329,7 +357,7 @@ impl cosmic::Application for Minimize {
                 )
                 .into()
         });
-        let overflow_btn = if max_icon_count < self.apps.len() {
+        let overflow_btn = if max_icon_count < apps.len() {
             let icon = match self.core.applet.anchor {
                 PanelAnchor::Bottom => "go-up-symbolic",
                 PanelAnchor::Left => "go-next-symbolic",
@@ -396,12 +424,9 @@ impl cosmic::Application for Minimize {
     }
 
     fn view_window(&self, _id: window::Id) -> Element<'_, Self::Message> {
-        let max_icon_count = self.max_icon_count().map_or(self.apps.len(), |n| {
-            if n < self.apps.len() {
-                n - 1
-            } else {
-                self.apps.len()
-            }
+        let apps = self.visible_apps();
+        let max_icon_count = self.max_icon_count(apps.len()).map_or(apps.len(), |n| {
+            if n < apps.len() { n - 1 } else { apps.len() }
         });
         let (width, _) = self.core.applet.suggested_size(false);
         let (major_padding, cross_padding) = self.core.applet.suggested_padding(false);
@@ -413,7 +438,7 @@ impl cosmic::Application for Minimize {
         } else {
             (cross_padding, major_padding)
         };
-        let icon_buttons = self.apps[max_icon_count..].iter().map(|app| {
+        let icon_buttons = apps[max_icon_count..].iter().map(|app| {
             tooltip(
                 Element::from(crate::window_image::WindowImage::new(
                     app.wayland_image.clone(),

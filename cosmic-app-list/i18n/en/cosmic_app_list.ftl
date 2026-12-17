@@ -6,3 +6,6 @@ new-window = New Window
 run = Run
 run-on = Run on {$gpu}
 run-on-default = (Default)
+group = Group
+ungroup = Ungroup
+group-empty = No apps grouped yet

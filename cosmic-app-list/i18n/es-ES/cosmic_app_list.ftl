@@ -6,3 +6,6 @@ new-window = Nueva ventana
 run = Ejecutar
 run-on = Ejectuar en {$gpu}
 run-on-default = (Predeterminado)
+group = Grupo
+ungroup = Desagrupar
+group-empty = Todavía no hay apps agrupadas

@@ -1111,6 +1111,7 @@ name = "cosmic-applet-minimize"
 version = "1.12.0"
 dependencies = [
  "anyhow",
+ "cosmic-app-list-config",
  "i18n-embed",
  "i18n-embed-fl",
  "image",

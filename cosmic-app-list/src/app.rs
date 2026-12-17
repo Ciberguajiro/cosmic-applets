@@ -59,7 +59,7 @@ use cosmic::{
 use cosmic_app_list_config::{APP_ID, AppListConfig};
 use cosmic_launch::gpu;
 use cosmic_protocols::toplevel_info::v1::client::zcosmic_toplevel_handle_v1::State;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
     borrow::Cow,
     path::PathBuf,
@@ -73,6 +73,49 @@ use url::Url;
 pub static SHARED_ZBUS_SESSION: OnceLock<Option<zbus::Connection>> = OnceLock::new();
 
 static MIME_TYPE: &str = "text/uri-list";
+static APP_ITEM_MIME: &str = "application/x-cosmic-app-list-app";
+
+fn seeded_background_color(seed: u32) -> iced::Color {
+    let hue = (seed % 360) as f32 / 360.0;
+    let saturation = 0.45;
+    let value = 0.35;
+    let h = hue * 6.0;
+    let i = h.floor() as i32;
+    let f = h - h.floor();
+    let p = value * (1.0 - saturation);
+    let q = value * (1.0 - f * saturation);
+    let t = value * (1.0 - (1.0 - f) * saturation);
+    let (r, g, b) = match i.rem_euclid(6) {
+        0 => (value, t, p),
+        1 => (q, value, p),
+        2 => (p, value, t),
+        3 => (p, q, value),
+        4 => (t, p, value),
+        _ => (value, p, q),
+    };
+    iced::Color::from_rgb(r, g, b)
+}
+
+fn group_background_color(group_id: u32) -> iced::Color {
+    seeded_background_color(group_id.wrapping_mul(2_654_435_761))
+}
+
+fn icon_background_container<'a>(
+    child: impl Into<Element<'a, Message>>,
+    bg: iced::Color,
+) -> Element<'a, Message> {
+    container(child)
+        .padding(0)
+        .class(Container::custom(move |theme| container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border {
+                radius: theme.cosmic().corner_radii.radius_xs.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }))
+        .into()
+}
 
 pub fn run() -> cosmic::iced::Result {
     cosmic::applet::run::<CosmicAppList>(())
@@ -157,6 +200,7 @@ pub enum DockItemId {
     Item(u32),
     ActiveOverflow,
     FavoritesOverflow,
+    Group(u32),
 }
 
 impl From<u32> for DockItemId {
@@ -213,6 +257,7 @@ impl DockItem {
             toplevels.iter().collect()
         };
         let toplevel_count = filtered_toplevels.len();
+        let app_key = desktop_info.id().to_string();
 
         let app_icon = AppletIconData::new(applet);
 
@@ -293,7 +338,6 @@ impl DockItem {
             .padding(app_icon.padding)
             .selected(is_focused)
             .class(app_list_icon_style(is_focused));
-
         let icon_button: Element<_> = if interaction_enabled {
             mouse_area(
                 icon_button
@@ -317,29 +361,35 @@ impl DockItem {
         };
 
         let path = desktop_info.path.clone();
-        let icon_button = if dnd_source_enabled && interaction_enabled {
-            DndSource::with_id(icon_button, cosmic::widget::Id::new("asdfasdfadfs"))
-                .window(window_id)
-                .drag_icon(move |_| {
-                    (
-                        cosmic_icon.clone().into(),
-                        iced::core::widget::tree::State::None,
-                        iced::Vector::ZERO,
-                    )
-                })
-                .drag_threshold(16.)
-                .drag_content(move || DndPathBuf(path.clone()))
-                .on_start(Some(Message::StartDrag(*id)))
-                .on_cancel(Some(Message::DragFinished))
-                .on_finish(Some(Message::DragFinished))
+        let initial_icon_button: Element<_> = if dnd_source_enabled && interaction_enabled {
+            let drag_app_key = app_key.clone();
+            Element::from(
+                DndSource::with_id(icon_button, cosmic::widget::Id::new(format!("dock-{id}")))
+                    .window(window_id)
+                    .drag_icon(move |_| {
+                        (
+                            cosmic_icon.clone().into(),
+                            iced::core::widget::tree::State::None,
+                            iced::Vector::ZERO,
+                        )
+                    })
+                    .drag_threshold(16.)
+                    .drag_content(move || DndPathBuf {
+                        path: path.clone(),
+                        app_id: Some(drag_app_key.clone()),
+                    })
+                    .on_start(Some(Message::StartDrag(*id)))
+                    .on_cancel(Some(Message::DragFinished))
+                    .on_finish(Some(Message::DragFinished)),
+            )
         } else {
-            dnd_source(icon_button)
+            Element::from(dnd_source::<Message, DndPathBuf>(icon_button))
         };
 
         if let Some(tracker) = rectangle_tracker {
-            tracker.container((*id).into(), icon_button).into()
+            tracker.container((*id).into(), initial_icon_button).into()
         } else {
-            icon_button.into()
+            initial_icon_button
         }
     }
 }
@@ -380,6 +430,14 @@ pub struct CosmicAppList {
     locales: Arc<[String]>,
     overflow_favorites_popup: Option<window::Id>,
     overflow_active_popup: Option<window::Id>,
+    group_popup: Option<GroupPopup>,
+}
+
+#[derive(Debug, Clone)]
+struct GroupPopup {
+    parent: window::Id,
+    id: window::Id,
+    group_id: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -418,6 +476,10 @@ pub enum Message {
     ConfigUpdated(AppListConfig),
     OpenFavorites,
     OpenActive,
+    GroupPopup(Option<u32>, window::Id),
+    DropOnGroup { source: String, target: String },
+    RemoveFromGroup { group: u32, app: String },
+    Ungroup(u32),
     Surface(surface::Action<Message>),
 }
 
@@ -661,6 +723,9 @@ impl CosmicAppList {
         if let Some(popup) = self.overflow_favorites_popup.take() {
             commands.push(destroy_popup(popup));
         }
+        if let Some(popup) = self.group_popup.take() {
+            commands.push(destroy_popup(popup.id));
+        }
         Task::batch(commands)
     }
 
@@ -794,6 +859,115 @@ impl CosmicAppList {
     // Check if a specific toplevel is focused
     fn is_focused(&self, handle: &ExtForeignToplevelHandleV1) -> bool {
         self.currently_active_toplevel().contains(handle)
+    }
+
+    fn dock_item_minimized(dock_item: &DockItem) -> bool {
+        dock_item
+            .toplevels
+            .iter()
+            .any(|(info, _)| info.state.contains(&State::Minimized))
+    }
+
+    fn hide_minimized_in_active_list(&self, dock_item: &DockItem) -> bool {
+        let key = dock_item.desktop_info.id().to_string();
+        Self::dock_item_minimized(dock_item) && self.config.group_for_app(&key).is_none()
+    }
+
+    fn group_drop_target<'a>(
+        child: impl Into<Element<'a, Message>>,
+        target: String,
+    ) -> Element<'a, Message> {
+        DndDestination::for_data::<DndGroupDrag>(child, move |data, _| match data {
+            Some(DndGroupDrag(source)) => Message::DropOnGroup {
+                source,
+                target: target.clone(),
+            },
+            None => Message::DndDropFinished,
+        })
+        .into()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn grouped_icon_elements<'a>(
+        &'a self,
+        items: Vec<&'a DockItem>,
+        rendered_groups: &mut FxHashSet<u32>,
+        group_counts: &FxHashMap<u32, usize>,
+        focused_item: &[ExtForeignToplevelHandleV1],
+        dot_radius: [f32; 4],
+        window_id: window::Id,
+    ) -> Vec<Element<'a, Message>> {
+        let app_icon = AppletIconData::new(&self.core.applet);
+        let mut elements = Vec::with_capacity(items.len());
+        for dock_item in items {
+            let key = dock_item.desktop_info.id().to_string();
+            if let Some(group) = self.config.group_for_app(&key)
+                && group_counts.get(&group.id).copied().unwrap_or(0) >= 2
+            {
+                if rendered_groups.insert(group.id) {
+                    let cosmic_icon = cosmic::widget::icon(
+                        fde::IconSource::from_unknown(
+                            dock_item.desktop_info.icon().unwrap_or_default(),
+                        )
+                        .as_cosmic_icon(),
+                    )
+                    .size(128)
+                    .width(app_icon.icon_size.into())
+                    .height(app_icon.icon_size.into());
+                    let btn = button::custom(cosmic_icon)
+                        .padding(app_icon.padding)
+                        .class(app_list_icon_style(false))
+                        .on_press(Message::GroupPopup(Some(group.id), window_id));
+                    let bg = group_background_color(group.id);
+                    let btn: Element<_> = icon_background_container(btn, bg);
+                    let target = group.apps.first().cloned().unwrap_or_else(|| key.clone());
+                    let btn = self.core.applet.applet_tooltip::<Message>(
+                        btn,
+                        format!("{} ({})", fl!("group"), group.apps.len()),
+                        self.popup.is_some() || self.group_popup.is_some(),
+                        Message::Surface,
+                        None,
+                    );
+                    let btn = Self::group_drop_target(btn, target);
+                    let btn: Element<_> = if let Some(tracker) = self.rectangle_tracker.as_ref() {
+                        tracker.container(DockItemId::Group(group.id), btn).into()
+                    } else {
+                        btn.into()
+                    };
+                    elements.push(btn);
+                }
+                continue;
+            }
+
+            let filtered_is_focused = dock_item
+                .toplevels
+                .iter()
+                .filter(|(info, _)| self.is_on_current_monitor_and_workspace(info))
+                .any(|y| focused_item.contains(&y.0.foreign_toplevel));
+
+            let icon = self.core.applet.applet_tooltip::<Message>(
+                dock_item.as_icon(
+                    &self.core.applet,
+                    self.rectangle_tracker.as_ref(),
+                    self.popup.is_none() && self.group_popup.is_none(),
+                    self.config.enable_drag_source,
+                    filtered_is_focused,
+                    dot_radius,
+                    window_id,
+                    Some(&|info| self.is_on_current_monitor_and_workspace(info)),
+                ),
+                dock_item
+                    .desktop_info
+                    .full_name(&self.locales)
+                    .unwrap_or_default()
+                    .into_owned(),
+                self.popup.is_some() || self.group_popup.is_some(),
+                Message::Surface,
+                None,
+            );
+            elements.push(Self::group_drop_target(icon, key).into());
+        }
+        elements
     }
 }
 
@@ -1044,8 +1218,15 @@ impl cosmic::Application for CosmicAppList {
                 if let Some(tx) = self.wayland_sender.as_ref() {
                     let _ = tx.send(WaylandRequest::Toplevel(ToplevelRequest::Activate(handle)));
                 }
+                let mut cmds = Vec::new();
                 if let Some(p) = self.popup.take() {
-                    return destroy_popup(p.id);
+                    cmds.push(destroy_popup(p.id));
+                }
+                if let Some(p) = self.group_popup.take() {
+                    cmds.push(destroy_popup(p.id));
+                }
+                if !cmds.is_empty() {
+                    return Task::batch(cmds);
                 }
             }
             Message::Toggle(handle) => {
@@ -1056,8 +1237,15 @@ impl cosmic::Application for CosmicAppList {
                         ToplevelRequest::Activate(handle)
                     }));
                 }
+                let mut cmds = Vec::new();
                 if let Some(p) = self.popup.take() {
-                    return destroy_popup(p.id);
+                    cmds.push(destroy_popup(p.id));
+                }
+                if let Some(p) = self.group_popup.take() {
+                    cmds.push(destroy_popup(p.id));
+                }
+                if !cmds.is_empty() {
+                    return Task::batch(cmds);
                 }
             }
             Message::CloseToplevel(handle) => {
@@ -1194,7 +1382,8 @@ impl cosmic::Application for CosmicAppList {
                     return Task::none();
                 };
                 if let Some(DndOffer { dock_item, .. }) = self.dnd_offer.as_mut()
-                    && let Ok(de) = fde::DesktopEntry::from_path(file_path.0, Some(&self.locales))
+                    && let Ok(de) =
+                        fde::DesktopEntry::from_path(file_path.path, Some(&self.locales))
                 {
                     self.item_ctr += 1;
                     *dock_item = Some(DockItem {
@@ -1462,6 +1651,9 @@ impl cosmic::Application for CosmicAppList {
                         gpu_override,
                     });
                 }
+                if let Some(p) = self.group_popup.take() {
+                    return destroy_popup(p.id);
+                }
             }
             Message::Rectangle(u) => match u {
                 RectangleUpdate::Rectangle(r) => {
@@ -1527,6 +1719,9 @@ impl cosmic::Application for CosmicAppList {
                 }
                 if self.overflow_favorites_popup.is_some_and(|p| p == id) {
                     self.overflow_favorites_popup = None;
+                }
+                if self.group_popup.as_ref().is_some_and(|p| p.id == id) {
+                    self.group_popup = None;
                 }
             }
             Message::OpenActive => {
@@ -1665,6 +1860,94 @@ impl cosmic::Application for CosmicAppList {
                 }
                 return Task::batch(cmds);
             }
+            Message::GroupPopup(group_id, parent_window_id) => {
+                if let Some(popup) = self.group_popup.as_ref()
+                    && popup.parent == parent_window_id
+                    && popup.group_id == group_id
+                    && let Some(popup) = self.group_popup.take()
+                {
+                    return destroy_popup(popup.id);
+                }
+
+                let mut cmds = vec![self.close_popups()];
+                let Some(anchor) = group_id.map(DockItemId::Group) else {
+                    return Task::batch(cmds);
+                };
+                let Some(rectangle) = self.rectangles.get(&anchor).copied() else {
+                    return Task::batch(cmds);
+                };
+                let new_id = window::Id::unique();
+                self.group_popup = Some(GroupPopup {
+                    parent: parent_window_id,
+                    id: new_id,
+                    group_id,
+                });
+                let popup_task = cosmic::surface::surface_task(cosmic::surface::action::app_popup(
+                    |_| Default::default(),
+                    move |app: &mut Self| {
+                        let mut popup_settings = app.core.applet.get_popup_settings(
+                            parent_window_id,
+                            new_id,
+                            None,
+                            None,
+                            None,
+                        );
+                        let iced::Rectangle {
+                            x,
+                            y,
+                            width,
+                            height,
+                        } = rectangle;
+                        popup_settings.positioner.anchor_rect = iced::Rectangle::<i32> {
+                            x: x as i32,
+                            y: y as i32,
+                            width: width as i32,
+                            height: height as i32,
+                        };
+                        popup_settings.positioner.size_limits = Limits::NONE
+                            .min_width(1.)
+                            .min_height(1.)
+                            .max_width(600.)
+                            .max_height(600.);
+                        popup_settings
+                    },
+                    None,
+                ));
+                cmds.push(popup_task);
+                return Task::batch(cmds);
+            }
+            Message::DropOnGroup { source, target } => {
+                let config = Config::new(APP_ID, AppListConfig::VERSION).unwrap();
+                self.config.add_to_group(&source, &target, &config);
+                if let Some(popup) = self.group_popup.take() {
+                    if let Some(open_group) = popup.group_id
+                        && self.config.group_by_id(open_group).is_none()
+                    {
+                        return destroy_popup(popup.id);
+                    }
+                    self.group_popup = Some(popup);
+                }
+            }
+            Message::RemoveFromGroup { group, app } => {
+                let config = Config::new(APP_ID, AppListConfig::VERSION).unwrap();
+                let remains = self.config.remove_from_group(group, &app, &config);
+                if !remains
+                    && let Some(popup) = self.group_popup.take()
+                    && popup.group_id == Some(group)
+                {
+                    return destroy_popup(popup.id);
+                }
+            }
+            Message::Ungroup(group) => {
+                let config = Config::new(APP_ID, AppListConfig::VERSION).unwrap();
+                self.config.ungroup(group, &config);
+                if let Some(popup) = self.group_popup.take() {
+                    if popup.group_id == Some(group) {
+                        return destroy_popup(popup.id);
+                    }
+                    self.group_popup = Some(popup);
+                }
+            }
             Message::Pressed(id) => {
                 if self.popup.is_some() && self.core.main_window_id() == Some(id) {
                     return self.close_popups();
@@ -1725,7 +2008,7 @@ impl cosmic::Application for CosmicAppList {
                 }
             })
             .collect();
-        let mut favorites: Vec<_> = favorites[favorite_to_remove..]
+        let favorite_items: Vec<&DockItem> = favorites[favorite_to_remove..]
             .iter()
             .rev()
             // If dnd_offer is Some, then the user is dragging a favorite app icon. Don't add the icon here, it'll get inserted later at mouse position
@@ -1734,38 +2017,48 @@ impl cosmic::Application for CosmicAppList {
                     dragging_id != &dock_item.original_app_id
                 })
             })
-            .map(|dock_item| {
-                let filtered_is_focused = dock_item
-                    .toplevels
-                    .iter()
-                    .filter(|(info, _)| self.is_on_current_monitor_and_workspace(info))
-                    .any(|y| focused_item.contains(&y.0.foreign_toplevel));
+            .copied()
+            .collect();
 
-                self.core
-                    .applet
-                    .applet_tooltip::<Message>(
-                        dock_item.as_icon(
-                            &self.core.applet,
-                            self.rectangle_tracker.as_ref(),
-                            self.popup.is_none(),
-                            self.config.enable_drag_source,
-                            filtered_is_focused,
-                            dot_radius,
-                            self.core.main_window_id().unwrap(),
-                            Some(&|info| self.is_on_current_monitor_and_workspace(info)),
-                        ),
-                        dock_item
-                            .desktop_info
-                            .full_name(&self.locales)
-                            .unwrap_or_default()
-                            .into_owned(),
-                        self.popup.is_some(),
-                        Message::Surface,
-                        None,
-                    )
-                    .into()
+        let filtered_active_list: Vec<_> = self
+            .active_list
+            .iter()
+            .filter(|dock_item| {
+                dock_item.toplevels.iter().any(|(toplevel_info, _)| {
+                    self.is_on_current_monitor_and_workspace(toplevel_info)
+                })
             })
             .collect();
+
+        let active_cutoff = active_popup_cutoff.map_or(filtered_active_list.len(), |n| {
+            if n < filtered_active_list.len() {
+                n.saturating_sub(1)
+            } else {
+                n
+            }
+        });
+        let active_items: Vec<&DockItem> = filtered_active_list[..active_cutoff]
+            .iter()
+            .copied()
+            .filter(|item| !self.hide_minimized_in_active_list(item))
+            .collect();
+
+        let mut group_counts: FxHashMap<u32, usize> = FxHashMap::default();
+        for dock_item in favorite_items.iter().chain(active_items.iter()) {
+            let key = dock_item.desktop_info.id().to_string();
+            if let Some(group) = self.config.group_for_app(&key) {
+                *group_counts.entry(group.id).or_default() += 1;
+            }
+        }
+        let mut rendered_groups = FxHashSet::default();
+        let mut favorites = self.grouped_icon_elements(
+            favorite_items,
+            &mut rendered_groups,
+            &group_counts,
+            &focused_item,
+            dot_radius,
+            self.core.main_window_id().unwrap(),
+        );
 
         if favorite_popup_cutoff.is_some() {
             // button to show more favorites
@@ -1826,57 +2119,14 @@ impl cosmic::Application for CosmicAppList {
             );
         }
 
-        let filtered_active_list: Vec<_> = self
-            .active_list
-            .iter()
-            .filter(|dock_item| {
-                dock_item.toplevels.iter().any(|(toplevel_info, _)| {
-                    self.is_on_current_monitor_and_workspace(toplevel_info)
-                })
-            })
-            .collect();
-
-        let mut active: Vec<_> =
-            filtered_active_list[..active_popup_cutoff.map_or(filtered_active_list.len(), |n| {
-                if n < filtered_active_list.len() {
-                    n.saturating_sub(1)
-                } else {
-                    n
-                }
-            })]
-                .iter()
-                .map(|dock_item| {
-                    let filtered_is_focused = dock_item
-                        .toplevels
-                        .iter()
-                        .filter(|(info, _)| self.is_on_current_monitor_and_workspace(info))
-                        .any(|y| focused_item.contains(&y.0.foreign_toplevel));
-
-                    self.core
-                        .applet
-                        .applet_tooltip(
-                            dock_item.as_icon(
-                                &self.core.applet,
-                                self.rectangle_tracker.as_ref(),
-                                self.popup.is_none(),
-                                self.config.enable_drag_source,
-                                filtered_is_focused,
-                                dot_radius,
-                                self.core.main_window_id().unwrap(),
-                                Some(&|info| self.is_on_current_monitor_and_workspace(info)),
-                            ),
-                            dock_item
-                                .desktop_info
-                                .full_name(&self.locales)
-                                .unwrap_or_default()
-                                .into_owned(),
-                            self.popup.is_some(),
-                            Message::Surface,
-                            None,
-                        )
-                        .into()
-                })
-                .collect();
+        let mut active = self.grouped_icon_elements(
+            active_items,
+            &mut rendered_groups,
+            &group_counts,
+            &focused_item,
+            dot_radius,
+            self.core.main_window_id().unwrap(),
+        );
 
         if active_popup_cutoff.is_some_and(|n| n < filtered_active_list.len()) {
             // button to show more active
@@ -2237,6 +2487,112 @@ impl cosmic::Application for CosmicAppList {
                     }
                 },
             }
+        } else if let Some(GroupPopup { group_id, .. }) =
+            self.group_popup.as_ref().filter(|p| p.id == id)
+        {
+            if let Some(group) = group_id.and_then(|group_id| self.config.group_by_id(group_id)) {
+                let group_id = group.id;
+                let focused_item = self.currently_active_toplevel();
+                let dot_radius = theme.cosmic().radius_xs();
+                let members: Vec<&DockItem> = self
+                    .pinned_list
+                    .iter()
+                    .chain(self.active_list.iter())
+                    .filter(|dock_item| {
+                        let key = dock_item.desktop_info.id();
+                        group.apps.iter().any(|app| app == key)
+                    })
+                    .collect();
+                let mut icons: Vec<Element<_>> = Vec::new();
+                for dock_item in members {
+                    let key = dock_item.desktop_info.id().to_string();
+                    let filtered_is_focused = dock_item
+                        .toplevels
+                        .iter()
+                        .filter(|(info, _)| self.is_on_current_monitor_and_workspace(info))
+                        .any(|y| focused_item.contains(&y.0.foreign_toplevel));
+                    let icon_el: Element<_> = self
+                        .core
+                        .applet
+                        .applet_tooltip::<Message>(
+                            dock_item.as_icon(
+                                &self.core.applet,
+                                self.rectangle_tracker.as_ref(),
+                                self.popup.is_none(),
+                                self.config.enable_drag_source,
+                                filtered_is_focused,
+                                dot_radius,
+                                id,
+                                Some(&|info| self.is_on_current_monitor_and_workspace(info)),
+                            ),
+                            dock_item
+                                .desktop_info
+                                .full_name(&self.locales)
+                                .unwrap_or_default()
+                                .into_owned(),
+                            self.popup.is_some() || self.group_popup.is_some(),
+                            Message::Surface,
+                            Some(id),
+                        )
+                        .into();
+                    let remove_button =
+                        button::custom(icon::from_name("window-close-symbolic").size(10))
+                            .class(Button::Destructive)
+                            .on_press(Message::RemoveFromGroup {
+                                group: group_id,
+                                app: key,
+                            })
+                            .padding(1);
+                    let overlay = row![horizontal_space(), remove_button]
+                        .padding(2)
+                        .width(Length::Fill)
+                        .height(Length::Fill);
+                    icons.push(hover(icon_el, overlay).apply(mouse_area).into());
+                }
+                icons.push(
+                    button::text(fl!("ungroup"))
+                        .class(Button::MenuItem)
+                        .on_press(Message::Ungroup(group_id))
+                        .padding(menu_control_padding())
+                        .into(),
+                );
+                let content: Element<_> = match &self.core.applet.anchor {
+                    PanelAnchor::Left | PanelAnchor::Right => container(
+                        Column::with_children(icons)
+                            .spacing(4.0)
+                            .align_x(Alignment::Center)
+                            .padding(8),
+                    )
+                    .into(),
+                    PanelAnchor::Top | PanelAnchor::Bottom => container(
+                        Row::with_children(icons)
+                            .spacing(4.0)
+                            .align_y(Alignment::Center)
+                            .padding(8),
+                    )
+                    .into(),
+                };
+                let target = group.apps.first().cloned().unwrap_or_default();
+                let content: Element<_> = content;
+                let content = Self::group_drop_target(content, target);
+                self.core
+                    .applet
+                    .popup_container(content)
+                    .limits(
+                        Limits::NONE
+                            .min_width(1.)
+                            .min_height(1.)
+                            .max_width(600.)
+                            .max_height(600.),
+                    )
+                    .into()
+            } else {
+                self.core
+                    .applet
+                    .popup_container(container(text::body(fl!("group-empty"))).padding(8))
+                    .limits(Limits::NONE.min_width(1.).min_height(1.))
+                    .into()
+            }
         } else if self
             .overflow_active_popup
             .as_ref()
@@ -2485,7 +2841,10 @@ impl cosmic::Application for CosmicAppList {
 }
 
 #[derive(Debug, Default, Clone)]
-pub struct DndPathBuf(PathBuf);
+pub struct DndPathBuf {
+    path: PathBuf,
+    app_id: Option<String>,
+}
 
 impl AllowedMimeTypes for DndPathBuf {
     fn allowed() -> std::borrow::Cow<'static, [String]> {
@@ -2498,12 +2857,12 @@ impl TryFrom<(Vec<u8>, String)> for DndPathBuf {
 
     fn try_from((data, mime_type): (Vec<u8>, String)) -> Result<Self, Self::Error> {
         if mime_type == MIME_TYPE {
-            if let Some(p) = String::from_utf8(data)
+            if let Some(path) = String::from_utf8(data)
                 .ok()
                 .and_then(|s| Url::from_str(&s).ok())
                 .and_then(|u| u.to_file_path().ok())
             {
-                Ok(DndPathBuf(p))
+                Ok(DndPathBuf { path, app_id: None })
             } else {
                 anyhow::bail!("Failed to parse.")
             }
@@ -2515,10 +2874,39 @@ impl TryFrom<(Vec<u8>, String)> for DndPathBuf {
 
 impl AsMimeTypes for DndPathBuf {
     fn available(&self) -> std::borrow::Cow<'static, [String]> {
-        std::borrow::Cow::Owned(vec![MIME_TYPE.to_string()])
+        std::borrow::Cow::Owned(vec![MIME_TYPE.to_string(), APP_ITEM_MIME.to_string()])
     }
 
-    fn as_bytes(&self, _mime_type: &str) -> Option<std::borrow::Cow<'static, [u8]>> {
-        Some(Cow::Owned(self.0.to_str()?.as_bytes().to_vec()))
+    fn as_bytes(&self, mime_type: &str) -> Option<std::borrow::Cow<'static, [u8]>> {
+        if mime_type == MIME_TYPE {
+            Some(Cow::Owned(self.path.to_str()?.as_bytes().to_vec()))
+        } else if mime_type == APP_ITEM_MIME {
+            self.app_id
+                .as_deref()
+                .map(|id| Cow::Owned(id.as_bytes().to_vec()))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DndGroupDrag(String);
+
+impl AllowedMimeTypes for DndGroupDrag {
+    fn allowed() -> std::borrow::Cow<'static, [String]> {
+        std::borrow::Cow::Owned(vec![APP_ITEM_MIME.to_string()])
+    }
+}
+
+impl TryFrom<(Vec<u8>, String)> for DndGroupDrag {
+    type Error = anyhow::Error;
+
+    fn try_from((data, mime_type): (Vec<u8>, String)) -> Result<Self, Self::Error> {
+        if mime_type == APP_ITEM_MIME {
+            Ok(DndGroupDrag(String::from_utf8(data)?))
+        } else {
+            anyhow::bail!("Invalid mime type.")
+        }
     }
 }

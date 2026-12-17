@@ -6,6 +6,7 @@ license = "GPL-3.0-only"
 
 [dependencies]
 anyhow.workspace = true
+cosmic-app-list-config = { path = "../cosmic-app-list/cosmic-app-list-config" }
 i18n-embed-fl.workspace = true
 i18n-embed.workspace = true
 image = { version = "0.25.9", default-features = false }
